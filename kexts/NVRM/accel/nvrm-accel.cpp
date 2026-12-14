@@ -69,7 +69,11 @@ static bool nvaccel_verbose() { static int v = -1; if (v < 0) { int x = 0; v = P
 static bool nvAccelLateRegistrationRequested()
 {
     uint32_t enabled = 0;
-    return PE_parse_boot_argn("nvfbstandby", &enabled, sizeof enabled) && enabled == 1;
+    if (PE_parse_boot_argn("nvfblate", &enabled, sizeof enabled))
+        return enabled == 1;
+
+    return PE_parse_boot_argn("nvfbstandby", &enabled, sizeof enabled) &&
+           (enabled == 1 || enabled == 2);
 }
 #include <libkern/c++/OSSymbol.h>
 #include "nvrm_vram_abi.h"
@@ -1171,6 +1175,23 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
         ALOG("NVDisplayPipe::initFramebufferResource(index %u): pipe %p drives framebuffer %p, which is none of ours -- "
              "refusing (never head 0's pages: that IS the bug)", index, this,
              *(void *const volatile *)((const uint8_t *)this + 0x98));
+        return nullptr;
+    }
+
+    // A14 Build 03: an offline standby framebuffer is
+    // registered with the display machine, but its dummy
+    // raster must not acquire an accelerator scanout mapping.
+    // Build 02 publishes NVRMKMSHead after a real modeset.
+    uint32_t standbyEnabled = 0;
+    if (PE_parse_boot_argn("nvfbstandby",
+                          &standbyEnabled,
+                          sizeof standbyEnabled) &&
+        (standbyEnabled == 1 || standbyEnabled == 2) &&
+        fb->metaCast("NVRMNVDAFramebuffer") &&
+        !fb->getProperty("NVRMKMSHead")) {
+        ALOG("A14B03: slot %u resource %u: "
+             "offline scanout initialization deferred",
+             head, index);
         return nullptr;
     }
 

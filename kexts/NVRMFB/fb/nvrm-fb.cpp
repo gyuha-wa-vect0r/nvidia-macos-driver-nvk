@@ -1546,10 +1546,14 @@ void NVRMNVDAFramebuffer::surveyBar1()
     if (!shown) FBLOG("  BAR survey: NO structured region found in %llu MB", fBarLen >> 20);
     else        FBLOG("  BAR survey: %u structured region(s) listed above", shown);
 }
-static bool nvrmStandbyRequested()
+// A14 Build 04: preserve legacy 0/1 behaviour,
+// while permitting two pre-published standby slots.
+static unsigned nvrmStandbyCount()
 {
-    UInt32 enabled = 0;
-    return PE_parse_boot_argn("nvfbstandby", &enabled, sizeof enabled) && enabled == 1;
+    UInt32 count = 0;
+    if (!PE_parse_boot_argn("nvfbstandby", &count, sizeof count))
+        return 0;
+    return count <= 2 ? count : 0;
 }
 
 bool NVRMNVDAFramebuffer::kapiInit()
@@ -1702,8 +1706,22 @@ bool NVRMNVDAFramebuffer::kapiInit()
         fSpareIndex = gNDpy > 0;
         // Tahoe opens the controller's framebuffers at boot. Publish one offline slot
         // so its first real monitor can be brought online through the same framebuffer.
-        fStandby = version_major == 25 && nvrmStandbyRequested() && !gSurroundMask && gNDpy > 0 && gNDpy == gNDpyBoot &&
-                   fIndex == (unsigned)gNDpy && fIndex < fNumHeads;
+        const unsigned standbyCount = nvrmStandbyCount();
+
+        fStandby = version_major == 25 &&
+                   standbyCount > 0 &&
+                   !gSurroundMask &&
+                   gNDpy > 0 &&
+                   gNDpyBoot > 0 &&
+                   fIndex >= (unsigned)gNDpyBoot &&
+                   fIndex - (unsigned)gNDpyBoot < standbyCount &&
+                   fIndex < fNumHeads &&
+                   fIndex < 4;
+
+        if (fStandby)
+            FBLOG("A14B04: reserve fb%u, boot displays %d, "
+                  "requested standby count %u, GPU heads %u",
+                  fIndex, gNDpyBoot, standbyCount, fNumHeads);
         if (!fStandby) return false;
         fHotplugBorn = false;
         fDpyLost = true;
@@ -1820,7 +1838,25 @@ bool NVRMNVDAFramebuffer::kapiInit()
     {
         fBootMode = fMode; fBootW = fW; fBootH = fH; fBootPitch = fPitch; fRasterW = fW; fRasterH = fH; fPitchAlign = pitchAlign;
         if (fStandby) {
-            fModesAllocSize = fAllocSize = nvrmfb_scanout_floor(fBarLen, pitchAlign, (unsigned)gNDpy + 1);
+            unsigned plannedHeads =
+                (unsigned)gNDpyBoot + nvrmStandbyCount();
+
+            if (plannedHeads > fNumHeads)
+                plannedHeads = fNumHeads;
+
+            if (plannedHeads > 4)
+                plannedHeads = 4;
+
+            if (plannedHeads < (unsigned)gNDpy)
+                plannedHeads = (unsigned)gNDpy;
+
+            fModesAllocSize = fAllocSize =
+                nvrmfb_scanout_floor(
+                    fBarLen, pitchAlign, plannedHeads);
+
+            FBLOG("A14B04: fb%u reserve budget: "
+                  "%llu bytes, planned heads %u",
+                  fIndex, fAllocSize, plannedHeads);
             fScalerMaxW = fRasterMaxW = fW;
             fScalerMaxH = fH;
         } else {
@@ -2569,12 +2605,26 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
     if (added || nnotify || nrelight)
         for (unsigned i = 0; i < sizeof gFBs / sizeof gFBs[0]; ++i)
             if (gFBs[i] && !gFBs[i]->fDpyLost) gFBs[i]->publishDisplayAudioProperties();
-    NVRMNVDAFramebuffer *standby = nullptr;
-    if (gNDpyBoot > 0 && gNDpyBoot < gNDpy && (unsigned)gNDpyBoot < sizeof gFBs / sizeof gFBs[0]) {
-        auto *fb = gFBs[gNDpyBoot];
-        if (fb && fb->fStandbyStarted && fb->fStandby && gDpy[gNDpyBoot].connected) {
-            standby = fb;
-            standby->retain();
+    NVRMNVDAFramebuffer *standby[16];
+    unsigned nstandby = 0;
+
+    if (gNDpyBoot > 0) {
+        for (unsigned k = (unsigned)gNDpyBoot;
+             k < (unsigned)gNDpy &&
+             k < sizeof gFBs / sizeof gFBs[0];
+             ++k) {
+
+            auto *fb = gFBs[k];
+
+            if (!fb || !fb->fStandbyStarted ||
+                !fb->fStandby || !gDpy[k].connected)
+                continue;
+
+            if (nstandby >= sizeof standby / sizeof standby[0])
+                break;
+
+            fb->retain();
+            standby[nstandby++] = fb;
         }
     }
     const unsigned displayCount = (unsigned)gNDpy;
@@ -2584,9 +2634,18 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
     gSurroundRecheck = false;
     IORecursiveLockUnlock(sl);
     IOFree(dd, sizeof *dd);
-    if (standby) {
-        if (standby->activateStandby()) standby->notifyConnectionChanged(100);
-        standby->release();
+    for (unsigned k = 0; k < nstandby; ++k) {
+        auto *fb = standby[k];
+
+        const bool activated = fb->activateStandby();
+
+        FBLOG("A14B04: fb%u standby activation result %u",
+              fb->fIndex, (unsigned)activated);
+
+        if (activated)
+            fb->notifyConnectionChanged(100);
+
+        fb->release();
     }
     if (surroundChanged) surroundCheck();
     for (unsigned f = 0; f < nnotify; f++) {
@@ -2701,6 +2760,20 @@ bool NVRMNVDAFramebuffer::activateStandby()
         NVRMDisplayGate ddc(fDdcSinkLock);
         fDpyLost = false;
     }
+    // A14 Build 02: publish the real KMS head only after
+    // standby modeset has successfully committed.
+    const bool headPublished =
+        setProperty("NVRMKMSHead",
+                    (unsigned long long)fHead, 32);
+
+    FBLOG("A14B02: fb%u standby activation: head %u, "
+          "mapping %u, modeSet %u, connect handler %u, "
+          "raster %ux%u",
+          fIndex, fHead, (unsigned)headPublished,
+          (unsigned)fModeSet,
+          (unsigned)(fConnect.proc != nullptr),
+          fW, fH);
+
     fStandby = false;
     publishTimingCaps();
     publishStartupTiming();

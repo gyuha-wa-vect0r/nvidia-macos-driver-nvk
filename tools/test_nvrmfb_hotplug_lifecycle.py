@@ -146,21 +146,28 @@ print('PASS: hotplug transition path; omitted handles require successful offline
 # modeset before commit or lose completion after the head has been programmed.
 activation = extract(src, 'bool NVRMNVDAFramebuffer::activateStandby()')
 enable = extract(src, 'IOReturn NVRMNVDAFramebuffer::enableController()')
-assert hotplug.index('IORecursiveLockUnlock(sl);') < hotplug.index('standby->activateStandby()')
-assert 'if (standby->activateStandby()) standby->notifyConnectionChanged(100);' in hotplug
+assert hotplug.index('IORecursiveLockUnlock(sl);') < hotplug.index('fb->activateStandby()')
+assert __import__('re').search(r'const bool activated = fb->activateStandby\(\);'r'.*?if \(activated\)\s+'r'fb->notifyConnectionChanged\(100\);',hotplug, __import__('re').S)
 assert activation.index('validateInitialDviMode();') < activation.index('switchMode(kModeId, mode,')
 sink_release = '{\n        NVRMDisplayGate ddc(fDdcSinkLock);\n        fDpyLost = false;\n    }'
 assert activation.count(sink_release) == 1 and activation.count('fDpyLost = false;') == 1
 assert activation.index('takeEdid(sink.edid, sink.edidSize);') < activation.index(sink_release) < activation.index('fStandby = false;')
 init = extract(src, 'bool NVRMNVDAFramebuffer::kapiInit()')
-assert 'fStandby = version_major == 25 && nvrmStandbyRequested() &&' in init
-assert 'PE_parse_boot_argn("nvfbstandby", &enabled, sizeof enabled) && enabled == 1' in src
+assert 'const unsigned standbyCount = nvrmStandbyCount();' in init
+assert 'fIndex >= (unsigned)gNDpyBoot' in init
+assert 'fIndex - (unsigned)gNDpyBoot < standbyCount' in init
+assert 'fIndex < fNumHeads' in init
+assert 'fIndex < 4' in init
+assert 'static unsigned nvrmStandbyCount()' in src
+assert 'PE_parse_boot_argn("nvfbstandby", &count, sizeof count)' in src
+assert 'return count <= 2 ? count : 0;' in src
 if 'if (fDdcBrightness && !fDdcBrightnessGate)' in enable:
     assert enable.index('if (fDdcBrightness && !fDdcBrightnessGate)') < enable.index('if (fStandby) return kIOReturnSuccess;')
 standby_fixture = r'''
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <string_view>
 #include "nvrmfb_scanout_reserve.h"
 using NvU32 = uint32_t;
 using NvU64 = uint64_t;
@@ -219,6 +226,26 @@ struct NVRMNVDAFramebuffer {
     void publishTimingCaps() { assert(!fDpyLost && !fStandby); }
     void publishStartupTiming() {}
     void publishDisplayAudioProperties() { ++publications; }
+    // A14B02 property fixture
+    unsigned headPropertyWrites = 0;
+    unsigned long long publishedHead = ~0ull;
+
+    bool setProperty(const char *key,
+                     unsigned long long value,
+                     unsigned bits) {
+        assert(key);
+        assert(std::string_view(key) == "NVRMKMSHead");
+        assert(bits == 32);
+        assert(value == fHead);
+        assert(fStandby && fOwnsHead);
+        assert(result == 0 && !fSubmissionFaulted);
+        assert(!fDpyLost);
+
+        ++headPropertyWrites;
+        publishedHead = value;
+        return true;
+    }
+
     bool activateStandby();
 };
 '''
@@ -243,18 +270,23 @@ int main() {
     assert(fb.fDisplay == 0 && fb.fConnector == 0 && fb.publications == 0);
     assert(fb.fMode.timings.hVisible == 0 && !fb.fHaveKmsMode);
     assert(gSinkGates == 0);
+    assert(fb.headPropertyWrites == 0);
     fb.result = 0;
     fb.dviRefresh = 60;
     assert(gDpy[1].vrr && fb.vrrAllowed());
     assert(fb.activateStandby() && fb.fOwnsHead && !fb.fDpyLost && fb.fDisplay == 21);
     assert(fb.fBootW == 1920 && fb.fMode.timings.refreshRate == 60);
     assert(fb.fBootH == 1080);
+    assert(fb.headPropertyWrites == 1);
+    assert(fb.publishedHead == fb.fHead);
+    assert(fb.publishedHead == 1);
     assert(fb.fBlackLutDeadline);
     assert(fb.fVrrSupported);
     assert(fb.fSize == nvrmfb_scanout_bytes(fb.fW, fb.fH, fb.fPitchAlign));
     assert(fb.fAllocSize == fb.fMemBytes && fb.fScalerMaxW == 1920);
     assert(gSinkGates == 1);
     assert(!fb.activateStandby() && fb.submissions == 2 && fb.publications == 1 && gSinkGates == 1);
+    assert(fb.headPropertyWrites == 1);
 
     NVRMNVDAFramebuffer fault;
     gFBs[1] = &fault;
@@ -262,6 +294,7 @@ int main() {
     fault.result = -1; fault.loseCompletion = true;
     assert(!fault.activateStandby() && fault.fOwnsHead && gHeadsTaken == 3);
     assert(!fault.activateStandby() && fault.submissions == 1 && fault.publications == 0);
+    assert(fault.headPropertyWrites == 0);
 }
 '''
 with tempfile.TemporaryDirectory() as td:
@@ -273,3 +306,28 @@ with tempfile.TemporaryDirectory() as td:
                     str(cpp), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
 print('PASS: reserved head activation, rejected modeset retry, duplicate event and lost completion')
+
+# A14 Build 04: dual standby source-level invariants.
+assert 'standby[nstandby++] = fb;' in hotplug
+assert 'fb->fStandbyStarted' in hotplug
+assert 'gDpy[k].connected' in hotplug
+
+activation_loop = hotplug.index(
+    'for (unsigned k = 0; k < nstandby; ++k)'
+)
+
+assert hotplug.index(
+    'IORecursiveLockUnlock(sl);'
+) < activation_loop
+
+activation = hotplug[activation_loop:]
+
+assert activation.index(
+    'fb->activateStandby()'
+) < activation.index(
+    'fb->notifyConnectionChanged(100)'
+) < activation.index(
+    'fb->release()'
+)
+
+print("PASS: Multiple standby collection and activation ordering")

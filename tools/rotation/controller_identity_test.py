@@ -12,7 +12,11 @@ assert start.index('configureRotation();') < start.index('configureControllerIde
 assert start.count('"IOFBDependentIndex"') == 0
 accel_start = method(accel, 'bool start(IOService *provider)')
 assert accel_start.index('fPCI = ') < accel_start.index('fFBNote = ')
-assert 'PE_parse_boot_argn("nvfbstandby", &enabled, sizeof enabled) && enabled == 1' in method(accel, 'static bool nvAccelLateRegistrationRequested(')
+late_registration = method(accel, 'static bool nvAccelLateRegistrationRequested(')
+assert 'PE_parse_boot_argn("nvfbstandby", &enabled, sizeof enabled)' in late_registration
+assert '(enabled == 1 || enabled == 2)' in late_registration
+assert 'PE_parse_boot_argn("nvfblate", &enabled, sizeof enabled)' in late_registration
+assert 'PE_parse_boot_argn("nvfblate", &enabled, sizeof enabled)' in method(accel, 'static bool nvAccelLateRegistrationRequested(')
 assert accel_start.index('nvAccelLateRegistrationRequested()') < accel_start.index('IOWorkLoop::workLoop()') < accel_start.index('fFBNote = ')
 assert accel_start.count('fLateFramebufferTimer = IOTimerEventSource::timerEventSource') == 1
 
